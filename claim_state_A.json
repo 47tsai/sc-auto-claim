@@ -1,8 +1,8 @@
 {
   "gameDay": "2026-12-16_16",
-  "success": false,
-  "lastClaimAt": "2026-12-16T08:01:40.352Z",
-  "lastResult": "失敗",
+  "success": true,
+  "lastClaimAt": "2026-12-16T16:01:39.908Z",
+  "lastResult": "成功",
   "fullScan": true,
   "logicVersion": 2
 }
