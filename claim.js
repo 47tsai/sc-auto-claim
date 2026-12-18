@@ -401,7 +401,10 @@ async function notify(claimed, accountName, isSuccess) {
     if (fatalPageError) state.lastError = fatalPageError;
     else delete state.lastError;
 
-    const isSuccess = claimed >= 1;
+    // Honest success: the whole page was scanned, nothing failed to click,
+    // and no fatal page error occurred. Click count alone is not success;
+    // a complete scan that found nothing claimable is also success.
+    const isSuccess = scanCompleted && !fatalPageError && failedClicks === 0;
     state.lastClaimAt = new Date().toISOString();
     state.lastResult = isSuccess ? "成功" : "失敗";
 
@@ -411,22 +414,26 @@ async function notify(claimed, accountName, isSuccess) {
 
     saveState(state);
     console.log(`RESULT=${isSuccess ? "success" : "failure"}`);
+    if (!isSuccess) process.exitCode = 1;
     await notify(claimed, ACCOUNT_NAME, isSuccess);
 
   } catch (err) {
     console.log("❌ error", err);
 
-    const isSuccess = claimed >= 1;
+    // An exception is a failure even if some clicks landed before it.
+    const isSuccess = false;
     state.lastClaimAt = new Date().toISOString();
-    state.lastResult = isSuccess ? "成功" : "失敗";
-    state.success = isSuccess;
+    state.lastResult = "失敗";
+    state.success = false;
+    state.fullScan = false;
     state.logicVersion = 2;
     state.lastError = String(err.message || err).slice(0, 500);
     saveState(state);
 
-    console.log("RESULT=" + (isSuccess ? "success" : "failure"));
+    console.log("RESULT=failure");
+    process.exitCode = 1;
     await notify(claimed, ACCOUNT_NAME, isSuccess);
   } finally {
-    await browser.close();
+    await browser.close().catch(() => {});
   }
 })();
