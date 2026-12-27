@@ -1,5 +1,11 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
+const {
+  evaluateVerification,
+  collectAllCandidateKeys,
+  decideOutcome,
+  buildNotifyPayload,
+} = require('./verify');
 
 const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK;
 const ACCOUNT_NAME = process.env.ACCOUNT_NAME || "Unknown";
@@ -32,39 +38,10 @@ function getGameDay() {
   return `${local.getUTCFullYear()}-${String(local.getUTCMonth() + 1).padStart(2, '0')}-${String(local.getUTCDate()).padStart(2, '0')}_16`;
 }
 
-async function notify(claimed, accountName, isSuccess) {
+async function notify(accountName, outcome) {
   if (!DISCORD_WEBHOOK) return;
 
-  const payload = {
-    embeds: [
-      {
-        title: isSuccess
-          ? "🎮 荒野亂鬥自動領取成功"
-          : "🎮 荒野亂鬥自動領取失敗",
-        color: isSuccess ? 0x2ecc71 : 0xe74c3c,
-        fields: [
-          {
-            name: "👤 帳號",
-            value: accountName,
-            inline: false
-          },
-          {
-            name: "🎁 結果",
-            value: isSuccess
-              ? `成功領取 ${claimed} 個`
-              : claimed > 0
-              ? `已點擊 ${claimed} 個，但頁面未能完整掃描或有按鈕點擊失敗`
-              : "沒有成功點擊可領取獎勵",
-            inline: false
-          }
-        ],
-        footer: {
-          text: "GitHub Actions Auto Claim"
-        },
-        timestamp: new Date().toISOString()
-      }
-    ]
-  };
+  const payload = buildNotifyPayload({ accountName, outcome });
 
   try {
     await fetch(DISCORD_WEBHOOK, {
@@ -88,7 +65,7 @@ async function notify(claimed, accountName, isSuccess) {
     saveState(state);
   }
 
-  if (state.success === true && (state.logicVersion === 2 || state.fullScan === true)) {
+  if (state.success === true && (state.logicVersion >= 2 || state.fullScan === true)) {
     console.log(`😴 [${ACCOUNT_NAME}] 今日已完成完整掃描並成功，跳過`);
     return;
   }
@@ -136,6 +113,8 @@ async function notify(claimed, accountName, isSuccess) {
     const scanStartedAt = Date.now();
     const successfulKeys = new Set();
     const roundFailedKeys = new Set();
+    // Every button actually clicked, for the post-claim verification pass.
+    const clickedItems = [];
 
     const findCandidates = async (scanId) => page.evaluate(({ scanId, selector, marker }) => {
       document.querySelectorAll("[" + marker + "]").forEach((el) => el.removeAttribute(marker));
@@ -229,6 +208,27 @@ async function notify(claimed, accountName, isSuccess) {
       await page.evaluate(() => window.scrollTo(0, 0));
     };
 
+    const pagePath = () => {
+      try {
+        const url = new URL(page.url());
+        return url.origin + url.pathname;
+      } catch {
+        return page.url();
+      }
+    };
+
+    // Record a clicked button for later verification. Wait briefly first:
+    // reloading immediately after the click could abort the claim request
+    // before it reaches the server.
+    const recordClicked = async (candidate, pathBefore) => {
+      await page.waitForTimeout(1200).catch(() => {});
+      clickedItems.push({
+        key: candidate.key,
+        label: candidate.label,
+        navigatedAway: pagePath() !== pathBefore
+      });
+    };
+
     let shouldStop = false;
 
     // Round 1 is the normal full-page pass. Round 2 is the one and only recovery pass.
@@ -264,6 +264,7 @@ async function notify(claimed, accountName, isSuccess) {
           console.log("🔎 [" + ACCOUNT_NAME + "] 找到候選元素：" +
             JSON.stringify(candidate.label) + " <" + candidate.tag + ">");
           const locator = page.locator("[" + MARKER + "=\"" + candidate.id + "\"]").first();
+          const pathBeforeClick = pagePath();
 
           let clickError = null;
           try {
@@ -278,8 +279,9 @@ async function notify(claimed, accountName, isSuccess) {
             successfulKeys.add(candidate.key);
             console.log("🟢 [" + ACCOUNT_NAME + "] 點擊操作成功：" +
               JSON.stringify(candidate.label) + "（累計 " + claimed + "）");
+            await recordClicked(candidate, pathBeforeClick);
             try {
-              await reloadPage("點擊操作成功後立即刷新");
+              await reloadPage("點擊操作成功後刷新");
             } catch (err) {
               fatalPageError = "點擊成功後刷新失敗：" + String(err.message || err);
               console.log("❌ [" + ACCOUNT_NAME + "] " + fatalPageError);
@@ -309,8 +311,9 @@ async function notify(claimed, accountName, isSuccess) {
             successfulKeys.add(candidate.key);
             console.log("🟡 [" + ACCOUNT_NAME + "] DOM 備援點擊成功：" +
               JSON.stringify(candidate.label) + "（累計 " + claimed + "）");
+            await recordClicked(candidate, pathBeforeClick);
             try {
-              await reloadPage("DOM 備援點擊後立即刷新");
+              await reloadPage("DOM 備援點擊後刷新");
             } catch (err) {
               fatalPageError = "DOM 備援點擊後刷新失敗：" + String(err.message || err);
               console.log("❌ [" + ACCOUNT_NAME + "] " + fatalPageError);
@@ -401,38 +404,112 @@ async function notify(claimed, accountName, isSuccess) {
     if (fatalPageError) state.lastError = fatalPageError;
     else delete state.lastError;
 
-    // Honest success: the whole page was scanned, nothing failed to click,
-    // and no fatal page error occurred. Click count alone is not success;
-    // a complete scan that found nothing claimable is also success.
-    const isSuccess = scanCompleted && !fatalPageError && failedClicks === 0;
+    // Post-claim verification: reload the store page and scan it top to
+    // bottom without clicking. Every clicked button must be gone from the
+    // claimable candidates; if it is still there, the claim did not land.
+    // Only runs when the claim pass itself was clean — otherwise the run
+    // is already a failure and the wording says so.
+    let verification = { status: 'nothing-to-verify', verifiedCount: 0, unconfirmed: [] };
+    if (claimed > 0 && scanCompleted && !fatalPageError && failedClicks === 0) {
+      console.log("🧾 [" + ACCOUNT_NAME + "] 開始到帳驗證：重新載入頁面並完整掃描（不點擊）");
+      let verifyScan = { keys: [], completed: false, error: null };
+      try {
+        await page.goto('https://store.supercell.com/brawlstars', {
+          waitUntil: 'domcontentloaded',
+          timeout: 60000
+        });
+        await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        verifyScan = await collectAllCandidateKeys({
+          findCandidates,
+          getMetrics: () => page.evaluate(() => ({
+            y: window.scrollY,
+            viewport: window.innerHeight,
+            height: Math.max(
+              document.body?.scrollHeight || 0,
+              document.documentElement?.scrollHeight || 0
+            )
+          })),
+          scrollDown: () => page.evaluate(() =>
+            window.scrollBy(0, Math.max(500, Math.floor(window.innerHeight * 0.75)))
+          ),
+          wait: (ms) => page.waitForTimeout(ms)
+        });
+      } catch (err) {
+        verifyScan = {
+          keys: [],
+          completed: false,
+          error: String(err.message || err)
+        };
+      }
+      if (!verifyScan.completed) {
+        console.log("⚠️ [" + ACCOUNT_NAME + "] 驗證掃描未完成：" + verifyScan.error);
+      }
+      verification = evaluateVerification({
+        clicked: clickedItems,
+        finalKeys: verifyScan.keys,
+        scanCompleted: verifyScan.completed
+      });
+      console.log("🧾 [" + ACCOUNT_NAME + "] 驗證結果：" + verification.status +
+        "（已確認 " + verification.verifiedCount + "/" + claimed + "）" +
+        (verification.unconfirmed.length
+          ? "；未確認：" + JSON.stringify(verification.unconfirmed)
+          : ""));
+    }
+
+    // Honest success: complete scan, no failed clicks, no fatal page
+    // error, and every clicked claim verified gone after reload. Click
+    // count alone is never success. A complete scan that found nothing
+    // claimable is success with wording that says 0.
+    const outcome = decideOutcome({
+      scanCompleted,
+      fatalPageError,
+      failedClicks,
+      claimed,
+      verification
+    });
+    const isSuccess = outcome.isSuccess;
     state.lastClaimAt = new Date().toISOString();
     state.lastResult = isSuccess ? "成功" : "失敗";
+    state.claimedCount = claimed;
+    state.verification = verification.status;
+    state.verifiedCount = verification.verifiedCount;
 
     state.success = isSuccess;
     state.fullScan = scanCompleted;
-    state.logicVersion = 2;
+    state.logicVersion = 3;
 
     saveState(state);
     console.log(`RESULT=${isSuccess ? "success" : "failure"}`);
     if (!isSuccess) process.exitCode = 1;
-    await notify(claimed, ACCOUNT_NAME, isSuccess);
+    await notify(ACCOUNT_NAME, outcome);
 
   } catch (err) {
     console.log("❌ error", err);
 
-    // An exception is a failure even if some clicks landed before it.
-    const isSuccess = false;
+    // An exception is a failure even if some clicks landed before it;
+    // those clicks were never verified, and the wording says so.
     state.lastClaimAt = new Date().toISOString();
     state.lastResult = "失敗";
     state.success = false;
     state.fullScan = false;
-    state.logicVersion = 2;
+    state.logicVersion = 3;
+    state.claimedCount = claimed;
+    state.verification = claimed > 0 ? "unreadable" : "nothing-to-verify";
+    state.verifiedCount = 0;
     state.lastError = String(err.message || err).slice(0, 500);
     saveState(state);
 
     console.log("RESULT=failure");
     process.exitCode = 1;
-    await notify(claimed, ACCOUNT_NAME, isSuccess);
+    await notify(ACCOUNT_NAME, decideOutcome({
+      scanCompleted: false,
+      fatalPageError: state.lastError,
+      failedClicks: 0,
+      claimed,
+      verification: { status: state.verification, verifiedCount: 0, unconfirmed: [] }
+    }));
   } finally {
     await browser.close().catch(() => {});
   }
