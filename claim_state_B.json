@@ -1,8 +1,11 @@
 {
-  "gameDay": "2026-12-27_16",
+  "gameDay": "2026-12-28_16",
   "success": true,
-  "lastClaimAt": "2026-12-27T08:02:12.481Z",
+  "lastClaimAt": "2026-12-28T08:03:19.317Z",
   "lastResult": "成功",
   "fullScan": true,
-  "logicVersion": 2
+  "logicVersion": 3,
+  "claimedCount": 1,
+  "verification": "verified",
+  "verifiedCount": 1
 }
